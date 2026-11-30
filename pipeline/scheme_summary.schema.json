@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.invalid/visio-scheme-summary-v1.schema.json",
+  "title": "Manual PDF scheme summary for editable Visio build",
+  "type": "object",
+  "required": ["format_version", "source", "template_vsdx", "output_vsdx", "page_name", "canvas_size_in", "objects", "subobjects", "elements", "links", "annotations"],
+  "properties": {
+    "format_version": {"const": 1},
+    "source": {
+      "type": "object",
+      "required": ["pdf", "page", "page_size_pt"],
+      "properties": {
+        "pdf": {"type": "string", "pattern": "\\.[Pp][Dd][Ff]$"},
+        "page": {"type": "integer", "minimum": 1},
+        "page_size_pt": {"$ref": "#/$defs/positivePair"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+        "notes": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
+    "template_vsdx": {"type": "string", "pattern": "\\.[Vv][Ss][Dd][Xx]$"},
+    "output_vsdx": {"type": "string", "pattern": "\\.[Vv][Ss][Dd][Xx]$"},
+    "page_name": {"type": "string", "minLength": 1},
+    "canvas_size_in": {"$ref": "#/$defs/positivePair"},
+    "objects": {"type": "array", "items": {"$ref": "#/$defs/object"}},
+    "subobjects": {"type": "array", "items": {"$ref": "#/$defs/subobject"}},
+    "elements": {"type": "array", "items": {"$ref": "#/$defs/element"}},
+    "links": {"type": "array", "items": {"$ref": "#/$defs/link"}},
+    "annotations": {"type": "array", "items": {"$ref": "#/$defs/annotation"}},
+    "style": {"type": "object", "properties": {"font": {"const": "Calibri"}, "object_fill_rgb": {"$ref": "#/$defs/rgb"}, "network_frame_rgb": {"$ref": "#/$defs/rgb"}}, "additionalProperties": false}
+  },
+  "$defs": {
+    "bbox": {"type": "array", "prefixItems": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "number", "minimum": 0, "maximum": 1}, {"type": "number", "minimum": 0, "maximum": 1}, {"type": "number", "minimum": 0, "maximum": 1}], "minItems": 4, "maxItems": 4},
+    "point": {"type": "array", "prefixItems": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "number", "minimum": 0, "maximum": 1}], "minItems": 2, "maxItems": 2},
+    "positivePair": {"type": "array", "prefixItems": [{"type": "number", "exclusiveMinimum": 0}, {"type": "number", "exclusiveMinimum": 0}], "minItems": 2, "maxItems": 2},
+    "rgb": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0, "maximum": 255}, {"type": "integer", "minimum": 0, "maximum": 255}, {"type": "integer", "minimum": 0, "maximum": 255}], "minItems": 3, "maxItems": 3},
+    "object": {"type": "object", "required": ["id", "title", "bbox_norm"], "properties": {"id": {"type": "string", "minLength": 1}, "title": {"type": "string"}, "bbox_norm": {"$ref": "#/$defs/bbox"}, "title_bbox_norm": {"$ref": "#/$defs/bbox"}, "fill_rgb": {"$ref": "#/$defs/rgb"}, "line_rgb": {"$ref": "#/$defs/rgb"}, "line_width_pt": {"type": "number", "exclusiveMinimum": 0}}, "additionalProperties": false},
+    "subobject": {"type": "object", "required": ["id", "parent_id", "title", "bbox_norm"], "properties": {"id": {"type": "string", "minLength": 1}, "parent_id": {"type": "string", "minLength": 1}, "title": {"type": "string"}, "bbox_norm": {"$ref": "#/$defs/bbox"}, "title_bbox_norm": {"$ref": "#/$defs/bbox"}, "line_rgb": {"$ref": "#/$defs/rgb"}, "line_pattern": {"type": "integer"}, "line_width_pt": {"type": "number", "exclusiveMinimum": 0}}, "additionalProperties": false},
+    "interface": {"type": "object", "required": ["id", "side", "text", "bbox_norm"], "properties": {"id": {"type": "string", "minLength": 1}, "side": {"enum": ["left", "right", "top", "bottom"]}, "text": {"type": "string", "minLength": 1}, "bbox_norm": {"$ref": "#/$defs/bbox"}, "line_rgb": {"$ref": "#/$defs/rgb"}, "font_size_pt": {"type": "number", "minimum": 2, "maximum": 36}}, "additionalProperties": false},
+    "element": {"type": "object", "required": ["id", "label", "frame_bbox_norm", "icon_bbox_norm", "label_bbox_norm"], "properties": {"id": {"type": "string", "minLength": 1}, "object_id": {"type": "string"}, "subobject_id": {"type": "string"}, "standalone": {"type": "boolean", "description": "True only when the PDF shows this network element outside every object/subobject frame."}, "label": {"type": "string"}, "master_name": {"type": "string"}, "symbol_type": {"type": "string"}, "frame_bbox_norm": {"$ref": "#/$defs/bbox"}, "icon_bbox_norm": {"$ref": "#/$defs/bbox"}, "label_bbox_norm": {"$ref": "#/$defs/bbox"}, "interfaces": {"type": "array", "items": {"$ref": "#/$defs/interface"}}, "frame_rgb": {"$ref": "#/$defs/rgb"}, "icon_line_rgb": {"$ref": "#/$defs/rgb"}, "font_size_pt": {"type": "number", "exclusiveMinimum": 0}}, "oneOf": [{"required": ["master_name"]}, {"required": ["symbol_type"]}], "additionalProperties": false},
+    "link": {"type": "object", "required": ["id", "from", "to"], "properties": {"id": {"type": "string", "minLength": 1}, "from": {"type": "string", "minLength": 1}, "to": {"type": "string", "minLength": 1}, "line_rgb": {"$ref": "#/$defs/rgb"}, "route_clearance_in": {"type": "number", "minimum": 0}, "route_points_norm": {"type": "array", "items": {"$ref": "#/$defs/point"}}, "wire_master_name": {"type": "string"}}, "additionalProperties": false},
+    "annotation": {
+      "type": "object",
+      "required": ["id", "kind"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["text", "line", "rectangle", "table"]},
+        "text": {"type": "string"},
+        "bbox_norm": {"$ref": "#/$defs/bbox"},
+        "points_norm": {"type": "array", "items": {"$ref": "#/$defs/point"}, "minItems": 2},
+        "font_size_pt": {"type": "number", "exclusiveMinimum": 0},
+        "line_rgb": {"$ref": "#/$defs/rgb"},
+        "fill_rgb": {"$ref": "#/$defs/rgb"},
+        "line_width_pt": {"type": "number", "exclusiveMinimum": 0},
+        "fill_opacity": {"type": "number", "minimum": 0, "maximum": 1},
+        "dash": {"enum": ["solid", "dash", "dot", "dash_dot", "dash_dot_dot"]},
+        "bold": {"type": "boolean"},
+        "align": {"enum": ["left", "center", "right", "justify"]},
+        "valign": {"enum": ["top", "middle", "bottom"]},
+        "cells": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+        "header_row": {"type": "boolean"},
+        "text_align": {"enum": ["left", "center", "right", "justify"]},
+        "column_widths_ratio": {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}},
+        "row_heights_ratio": {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}},
+        "target_text_id": {"type": "string"},
+        "avoid_frames": {"type": "boolean"},
+        "flexible_end": {"type": "boolean"},
+        "route_clearance_in": {"type": "number", "minimum": 0},
+        "source_element_id": {"type": "string"},
+        "source_interface_id": {"type": "string"},
+        "source_interface_side": {"enum": ["left", "right", "top", "bottom"]},
+        "allowed_obstacle_ids": {"type": "array", "items": {"type": "string"}},
+        "begin_arrow": {"type": "string"},
+        "end_arrow": {"type": "string"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,28 @@
+# Local diagrams and test artifacts
+*.vsdx
+*.vssx
+*.pdf
+*.png
+*.svg
+*.zip
+*.log
+*.tmp
+.env
+config.toml
+__pycache__/
+*.py[cod]
+
+# User supplied masters and source copies
+assets/*
+!assets/README.md
+profiles/
+backups/
+*.backup*
+server_before_*
+cleanup_unused_route_helpers.py
+inspect_source_connector.py
+
+# Generated pipeline artifacts
+pipeline/test_runs/
+pipeline/output/
+pipeline/_work/
