@@ -14,9 +14,14 @@
         "page": {"type": "integer", "minimum": 1},
         "page_size_pt": {"$ref": "#/$defs/positivePair"},
         "review_status": {"enum": ["pending", "manual_checked", "synthetic_fixture"]},
+        "reviewed_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
         "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
         "notes": {"type": "string"}
       },
+      "allOf": [{
+        "if": {"properties": {"review_status": {"const": "manual_checked"}}, "required": ["review_status"]},
+        "then": {"required": ["reviewed_ids"], "properties": {"reviewed_ids": {"minItems": 1}}}
+      }],
       "additionalProperties": false
     },
     "template_vsdx": {"type": "string", "pattern": "\\.[Vv][Ss][Dd][Xx]$"},

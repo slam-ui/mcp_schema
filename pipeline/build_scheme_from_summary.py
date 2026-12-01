@@ -1097,6 +1097,47 @@ def validate_source_review_status(source: dict[str, Any]) -> str:
     return status
 
 
+def source_review_item_ids(summary: dict[str, Any]) -> list[str]:
+    """Return every independently reviewable source entity in a page summary."""
+    item_ids: list[str] = []
+    for group in ("objects", "subobjects", "elements", "links", "annotations"):
+        for item in summary.get(group, []):
+            if isinstance(item, dict) and item.get("id") is not None:
+                item_ids.append(str(item["id"]).strip())
+    for element in summary.get("elements", []):
+        if isinstance(element, dict):
+            for interface in element.get("interfaces", []):
+                if isinstance(interface, dict) and interface.get("id") is not None:
+                    item_ids.append(str(interface["id"]).strip())
+    return sorted(item_ids)
+
+
+def validate_source_review_inventory(source: dict[str, Any], summary: dict[str, Any],
+                                     status: str | None = None) -> list[str]:
+    """Require a manual review receipt for each page entity before accepting a real source."""
+    status = status or validate_source_review_status(source)
+    if status == "synthetic_fixture":
+        return []
+    expected = source_review_item_ids(summary)
+    reviewed = source.get("reviewed_ids")
+    require(isinstance(reviewed, list),
+            "source.reviewed_ids must enumerate every reviewed object, subobject, element, interface, link, and annotation")
+    normalized = [str(value).strip() for value in reviewed]
+    require(all(normalized), "source.reviewed_ids cannot contain empty IDs")
+    require(len(normalized) == len(set(normalized)), "source.reviewed_ids contains duplicate IDs")
+    expected_set, reviewed_set = set(expected), set(normalized)
+    missing = sorted(expected_set - reviewed_set)
+    extra = sorted(reviewed_set - expected_set)
+    if missing or extra:
+        details = []
+        if missing:
+            details.append(f"missing {len(missing)}: {', '.join(missing[:8])}")
+        if extra:
+            details.append(f"unexpected {len(extra)}: {', '.join(extra[:8])}")
+        require(False, "source.reviewed_ids must exactly match all page summary IDs (" + "; ".join(details) + ")")
+    return expected
+
+
 def box(value: Any, name: str) -> list[float]:
     require(isinstance(value, list) and len(value) == 4, f"{name}: expected [left, top, right, bottom]")
     values = [float(v) for v in value]
@@ -1156,6 +1197,7 @@ def validate(summary: dict[str, Any]) -> tuple[Path, Path, Path, float, float]:
     for key in ("objects", "subobjects", "elements", "links", "annotations"):
         require(isinstance(summary[key], list), f"{key} must be an array")
     require(summary["elements"], "At least one physical network element is required")
+    validate_source_review_inventory(src, summary, source_review_status)
 
     ids: set[str] = set()
     interface_ids: set[str] = set()
@@ -1331,6 +1373,10 @@ def main() -> int:
     layout_corrections = repair_embedded_title_collisions(summary)
     validate_json_schema(summary)
     pdf, template, output, page_w, page_h = validate(summary)
+    source_review_status = str(summary["source"]["review_status"]).strip().casefold()
+    source_reviewed_ids = (list(summary["source"].get("reviewed_ids", []))
+                           if source_review_status == "manual_checked" else [])
+    source_item_ids = source_review_item_ids(summary)
     python_exe = args.python.resolve(strict=True) if args.python.exists() else Path(sys.executable).resolve()
     run_dir = output.parent / (output.stem + "_qa")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1347,6 +1393,8 @@ def main() -> int:
         "cleaned_template_vsdx": str(cleaned_template), "template_cleanup": template_cleanup, "output_vsdx": str(output),
         "canvas_size_in": [page_w, page_h], "source_page_size_pt": summary["source"]["page_size_pt"],
         "local_ai_used": False, "source_review_status": source_review_status,
+        "source_item_count": len(source_item_ids), "source_reviewed_item_count": len(source_reviewed_ids),
+        "source_reviewed_ids": source_reviewed_ids,
         "payload": str(payload_path),
         "normalized_summary": str(normalized_summary_path),
         "text_normalizations": text_normalizations,
@@ -1375,6 +1423,8 @@ def main() -> int:
         report["steps"]["render"] = {"exit_code": rendered.returncode, "stdout": rendered.stdout, "stderr": rendered.stderr}
     inventory_path = run_dir / "inventory.json"
     inventory = {output.name: {"source_review_status": source_review_status, "pages": {summary["page_name"]: {
+        "source_item_count": len(source_item_ids), "source_reviewed_item_count": len(source_reviewed_ids),
+        "source_reviewed_ids": source_reviewed_ids,
         "device_count": len(summary["elements"]), "devices": [str(x["label"]) for x in summary["elements"]]}}}}
     inventory_path.write_text(json.dumps(inventory, ensure_ascii=False, indent=2), encoding="utf-8")
     qa_dir = run_dir / "structural_qa"

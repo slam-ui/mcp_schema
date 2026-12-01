@@ -29,6 +29,31 @@ class LayoutGuardrailTests(unittest.TestCase):
             scheme_builder.validate_source_review_status({"review_status": "synthetic_fixture"}),
             "synthetic_fixture")
 
+    def test_manual_source_review_requires_every_entity_and_interface_id(self) -> None:
+        summary = {
+            "objects": [{"id": "site"}],
+            "subobjects": [{"id": "cabinet"}],
+            "elements": [{"id": "switch", "interfaces": [{"id": "port_1"}]}],
+            "links": [{"id": "wire_1"}],
+            "annotations": [{"id": "note_1"}],
+        }
+        expected = ["cabinet", "note_1", "port_1", "site", "switch", "wire_1"]
+        source = {"review_status": "manual_checked", "reviewed_ids": expected}
+        self.assertEqual(scheme_builder.validate_source_review_inventory(source, summary), expected)
+        with self.assertRaisesRegex(ValueError, "missing 1: port_1"):
+            scheme_builder.validate_source_review_inventory(
+                {"review_status": "manual_checked", "reviewed_ids": [x for x in expected if x != "port_1"]},
+                summary)
+        with self.assertRaisesRegex(ValueError, "unexpected 1: guessed_device"):
+            scheme_builder.validate_source_review_inventory(
+                {"review_status": "manual_checked", "reviewed_ids": expected + ["guessed_device"]},
+                summary)
+        with self.assertRaisesRegex(ValueError, "duplicate IDs"):
+            scheme_builder.validate_source_review_inventory(
+                {"review_status": "manual_checked", "reviewed_ids": expected + ["site"]}, summary)
+        self.assertEqual(scheme_builder.validate_source_review_inventory(
+            {"review_status": "synthetic_fixture"}, summary), [])
+
     def test_book_build_status_keeps_real_sheets_pending_visual_review(self) -> None:
         self.assertEqual(book_builder.classify_book_status(["manual_checked"], 0, 0, False),
                          "built_pending_visual_review")

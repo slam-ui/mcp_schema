@@ -25,6 +25,7 @@ from build_scheme_from_summary import (
     read_json,
     run,
     sha256_file,
+    source_review_item_ids,
     validate,
     validate_json_schema,
 )
@@ -180,6 +181,12 @@ def main() -> int:
         "source_page_count": pdf_count, "initial_template_vsdx": str(initial_template),
         "output_vsdx": str(output), "local_ai_used": False,
         "summaries": [str(row["path"]) for row in rows], "page_builds": [], "steps": {},
+        "source_review_inventory": [{
+            "source_page": row["summary"]["source"]["page"],
+            "page_name": row["summary"]["page_name"],
+            "source_item_count": len(source_review_item_ids(row["summary"])),
+            "reviewed_ids": list(row["summary"]["source"].get("reviewed_ids", [])),
+        } for row in rows],
     }
     clean_template = run_dir / "clean_start.vsdx"
     template_cleanup = prepare_clean_vsdx(initial_template, clean_template,
@@ -216,9 +223,14 @@ def main() -> int:
             pass
         if proc.returncode == 0 and step_output.is_file():
             page_inventory_path = step_dir / "inventory.json"
+            reviewed_ids = list(summary["source"].get("reviewed_ids", []))
+            source_item_ids = source_review_item_ids(summary)
             page_inventory_path.write_text(json.dumps({step_output.name: {
                 "source_review_status": summary["source"]["review_status"], "pages": {
-                summary["page_name"]: {"device_count": len(summary["elements"]),
+                summary["page_name"]: {"source_item_count": len(source_item_ids),
+                                       "source_reviewed_item_count": len(reviewed_ids),
+                                       "source_reviewed_ids": reviewed_ids,
+                                       "device_count": len(summary["elements"]),
                                        "devices": [str(item["label"]) for item in summary["elements"]]}}}},
                 ensure_ascii=False, indent=2), encoding="utf-8")
             page_qa_dir = step_dir / "page_qa"
@@ -239,6 +251,9 @@ def main() -> int:
             print(f"Сборка остановлена на {summary['page_name']}; отчет: {run_dir / 'pipeline_book_report.json'}", file=sys.stderr)
             return 3
         inventory_pages[summary["page_name"]] = {
+            "source_item_count": len(source_review_item_ids(summary)),
+            "source_reviewed_item_count": len(summary["source"].get("reviewed_ids", [])),
+            "source_reviewed_ids": list(summary["source"].get("reviewed_ids", [])),
             "device_count": len(summary["elements"]),
             "devices": [str(item["label"]) for item in summary["elements"]],
         }

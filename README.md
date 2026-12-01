@@ -13,7 +13,7 @@ Set `VISIO_SCHEME_PYTHON` to the Python executable for the Visio MCP environment
 
 ## Build a complete book
 
-Prepare one reviewed summary for every PDF page. Set `source.review_status` to `manual_checked` only after visually checking every object, label, interface, and wire against that PDF page. Use `synthetic_fixture` only for generated tests. L2 summaries use `L2 лист N` with the original PDF page number. The last PDF page uses `L3`.
+Prepare one reviewed summary for every PDF page. Set `source.review_status` to `manual_checked` only after visually checking every object, label, interface, and wire against that PDF page, then list every object's, subobject's, device's, interface's, link's, and annotation's scene ID exactly once in `source.reviewed_ids`. The builder rejects missing, duplicate, or unexpected IDs. Use `synthetic_fixture` only for generated tests. L2 summaries use `L2 лист N` with the original PDF page number. The last PDF page uses `L3`.
 
 ```powershell
 python pipeline\build_scheme_book_from_summaries.py `
