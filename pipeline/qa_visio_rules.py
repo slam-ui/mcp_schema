@@ -961,6 +961,28 @@ class Auditor:
         # Embedded text and independent annotations: no clipping, ellipsis, keyboard-only issues.
         text_shapes = [s for s in page.shapes if s.text.strip()]
         dedicated_text_owners = {s.name for s in (solid_boxes + subobjects + frames + interfaces)}
+        embedded_title_boxes: list[tuple[ShapeInfo, tuple[float, float, float, float]]] = []
+        block_shapes = [*solid_boxes, *subobjects, *frames, *icons, *interfaces]
+        for owner in [*solid_boxes, *subobjects]:
+            if not owner.text.strip():
+                continue
+            title_bbox = text_box(owner, estimated=False)
+            if not title_bbox:
+                continue
+            embedded_title_boxes.append((owner, title_bbox))
+            for obstacle in block_shapes:
+                if obstacle.id == owner.id or not obstacle.bbox:
+                    continue
+                # The owner's own enclosing object/site frame is expected to contain its title.
+                if (obstacle in solid_boxes + subobjects and owner.bbox and
+                        contains(obstacle.bbox, owner.bbox, tol=0.005)):
+                    continue
+                dx, dy = overlap(title_bbox, obstacle.bbox)
+                if dx > TOL and dy > TOL:
+                    rule = "object_title_collision" if owner in solid_boxes else "subobject_title_collision"
+                    self.add("error", rule, filename, p, owner.name, obstacle.name,
+                             "Зона названия объекта/подобъекта перекрывает рамку, иконку или бирку; блоки должны быть разведены",
+                             title_bbox)
         for s in text_shapes:
             if "..." in s.text or "…" in s.text:
                 self.add("error", "text_truncated", filename, p, s.name, message="В тексте есть многоточие или явная обрезка", bbox=s.bbox)
@@ -1006,6 +1028,12 @@ class Auditor:
                 if overlap(ab, bb)[0] > TOL and overlap(ab, bb)[1] > TOL:
                     self.add("warning", "text_text_overlap_estimate", filename, p, a.name, b.name,
                              "Расчетные области текста перекрываются; проверить и развести", ab)
+            for owner, title_bbox in embedded_title_boxes:
+                if a.id == owner.id:
+                    continue
+                if overlap(ab, title_bbox)[0] > TOL and overlap(ab, title_bbox)[1] > TOL:
+                    self.add("error", "text_embedded_title_overlap", filename, p, a.name, owner.name,
+                             "Отдельная подпись перекрывает встроенное название объекта/подобъекта", ab)
 
         # Wires stay separate, connect to two interface shapes, and avoid unrelated blocks.
         endpoint_map: dict[str, list[ShapeInfo]] = defaultdict(list)
@@ -1083,6 +1111,10 @@ class Auditor:
                 if tb and any(segment_rect_interior(a, b, tb) for a, b in zip(pts, pts[1:])):
                     self.add("error", "wire_through_text_estimate", filename, p, wire.name, ann.name,
                              "Маршрут пересекает область подписи; сборщик должен автоматически обойти текстовый блок", tb)
+            for owner, title_bbox in embedded_title_boxes:
+                if any(segment_rect_interior(a, b, title_bbox) for a, b in zip(pts, pts[1:])):
+                    self.add("error", "wire_through_embedded_title", filename, p, wire.name, owner.name,
+                             "Провод проходит через встроенное название объекта/подобъекта", title_bbox)
             for x, y in pts:
                 if x < -TOL or y < -TOL or x > page.width + TOL or y > page.height + TOL:
                     self.add("warning", "wire_outside_page", filename, p, wire.name,
@@ -1143,6 +1175,11 @@ class Auditor:
                 if tb and any(segment_rect_interior(a, z, tb) for a, z in zip(pts, pts[1:])):
                     self.add("error", "auto_line_through_text", filename, p, line.name, ann.name,
                              "Вспомогательная стрелка пересекает текст или подпись", tb)
+                    break
+            for owner, title_bbox in embedded_title_boxes:
+                if any(segment_rect_interior(a, z, title_bbox) for a, z in zip(pts, pts[1:])):
+                    self.add("error", "auto_line_through_embedded_title", filename, p, line.name, owner.name,
+                             "Вспомогательная линия пересекает встроенное название объекта/подобъекта", title_bbox)
                     break
             for wire_name, wire_pts in routes.items():
                 crossing = None

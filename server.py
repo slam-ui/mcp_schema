@@ -390,7 +390,9 @@ def _route_endpoint_stub(point: tuple[float, float], port: dict[str, Any],
 def _find_clear_endpoint_stub_path(point: tuple[float, float], port: dict[str, Any],
                                    interface_id: str,
                                    blockers: list[tuple[str, tuple[float, float, float, float]]],
-                                   clearance: float) -> list[list[float]]:
+                                   clearance: float,
+                                   bounds: tuple[float, float, float, float] | None = None
+                                   ) -> list[list[float]]:
     """Find an outward interface exit that clears neighboring tags and frames."""
     side = str(port.get("side", ""))
     left, bottom, right, top = _rotated_bbox_page(
@@ -441,6 +443,11 @@ def _find_clear_endpoint_stub_path(point: tuple[float, float], port: dict[str, A
             path.append(edge_point)
         if math.dist(path[-1], outer) > 1e-8:
             path.append(outer)
+        if bounds is not None and any(
+                candidate[0] < bounds[0] - 1e-8 or candidate[0] > bounds[2] + 1e-8 or
+                candidate[1] < bounds[1] - 1e-8 or candidate[1] > bounds[3] + 1e-8
+                for candidate in path):
+            continue
         clear = True
         candidate_blockers: set[str] = set()
         for a, b in zip(path, path[1:]):
@@ -475,6 +482,9 @@ def _patch_native_wire_routes_and_remove_legacy(output_path: Path,
         output_member = _page_xml_member(output_zip, page_name)
         output_root = ET.fromstring(output_zip.read(output_member))
         shapes_by_scene = _page_shapes_by_scene_id(output_root)
+        page_bounds = tuple(float(value) for value in plan.get("page_bounds_in", []))
+        if len(page_bounds) != 4:
+            page_bounds = None
         route_vertices: dict[str, int] = {}
         route_search_summaries: list[dict[str, Any]] = []
         completed_routes: list[tuple[list[list[float]], dict[str, Any]]] = []
@@ -532,7 +542,8 @@ def _patch_native_wire_routes_and_remove_legacy(output_path: Path,
                         target_id = str(wire.get("target_interface_id", ""))
                         route, used_clearance, attempts = _orthogonal_route_with_endpoint_clearance_search(
                             start, end, source_port, source_id, target_port, target_id,
-                            route_obstacle_info, requested_clearance=route_clearance)
+                            route_obstacle_info, requested_clearance=route_clearance,
+                            bounds=page_bounds)
                         route_search_summaries.append({"scene_id": scene_id,
                                                        "requested_clearance_in": route_clearance,
                                                        "used_clearance_in": used_clearance,
@@ -543,7 +554,8 @@ def _patch_native_wire_routes_and_remove_legacy(output_path: Path,
                         route, used_clearance, attempts = _orthogonal_route_with_clearance_search(
                             existing_points[0], existing_points[-1],
                             [*_native_wire_route_obstacles(wire, plan), *prior_route_boxes],
-                            requested_clearance=max(0.0, float(wire.get("route_clearance_in", 0.06))))
+                            requested_clearance=max(0.0, float(wire.get("route_clearance_in", 0.06))),
+                            bounds=page_bounds)
                         route_search_summaries.append({"scene_id": scene_id,
                                                        "requested_clearance_in": max(
                                                            0.0, float(wire.get("route_clearance_in", 0.06))),
@@ -861,8 +873,17 @@ def _segment_enters_bbox(a: tuple[float, float], b: tuple[float, float],
 
 def _orthogonal_route_around_boxes(start: tuple[float, float], end: tuple[float, float],
                                    boxes: list[tuple[float, float, float, float]],
-                                   clearance: float = 0.06) -> list[list[float]]:
+                                   clearance: float = 0.06,
+                                   bounds: tuple[float, float, float, float] | None = None
+                                   ) -> list[list[float]]:
     """Find a short orthogonal path between two connector anchors without crossing boxes."""
+    if bounds is not None:
+        if len(bounds) != 4 or bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+            raise ValueError(f"Invalid connector route bounds: {bounds}.")
+        if any(point[0] < bounds[0] - 1e-8 or point[0] > bounds[2] + 1e-8 or
+               point[1] < bounds[1] - 1e-8 or point[1] > bounds[3] + 1e-8
+               for point in (start, end)):
+            raise ValueError("A connector anchor lies outside the page route bounds.")
     if math.dist(start, end) < 1e-9:
         return [[float(start[0]), float(start[1])], [float(end[0]), float(end[1])]]
     expanded = [(left - clearance, bottom - clearance,
@@ -876,6 +897,24 @@ def _orthogonal_route_around_boxes(start: tuple[float, float], end: tuple[float,
 
     if any(inside(start, box) for box in expanded) or any(inside(end, box) for box in expanded):
         raise ValueError("A connector anchor lies inside a blocked frame; move the interface outside the frame.")
+
+    # Most PDF links and leader legs are already orthogonal. Check their two
+    # possible one-bend routes before building the full visibility graph.
+    # This keeps dense pages fast while retaining the same clearance checks.
+    direct_routes: list[list[list[float]]] = []
+    for bend in ((float(start[0]), float(end[1])),
+                 (float(end[0]), float(start[1]))):
+        candidate = [[float(start[0]), float(start[1])]]
+        if math.dist(candidate[0], bend) > 1e-8:
+            candidate.append([bend[0], bend[1]])
+        if math.dist(candidate[-1], end) > 1e-8:
+            candidate.append([float(end[0]), float(end[1])])
+        if all(not _segment_enters_bbox(first, last, box, clearance=0.005)
+               for first, last in zip(candidate, candidate[1:]) for box in expanded):
+            direct_routes.append(candidate)
+    if direct_routes:
+        return min(direct_routes, key=lambda route: sum(
+            math.dist(first, last) for first, last in zip(route, route[1:])))
 
     # Limit the first search to the connection corridor. If that has no route,
     # retry with every obstacle so a valid path can go around a larger group.
@@ -895,15 +934,32 @@ def _orthogonal_route_around_boxes(start: tuple[float, float], end: tuple[float,
         if not relevant:
             relevant = obstacles
 
+        if bounds is not None:
+            bound_left, bound_bottom, bound_right, bound_top = bounds
+            # Keep each blocker at its true size when it crosses the page edge.
+            # Clipping it to the page and then applying the small edge tolerance
+            # in _segment_enters_bbox creates a false passable strip along the
+            # edge. A route can then hug that edge through the original blocker.
+            relevant = [box for box in relevant
+                        if box[2] > bound_left and box[0] < bound_right and
+                        box[3] > bound_bottom and box[1] < bound_top]
+
         xs = {float(start[0]), float(end[0])}
         ys = {float(start[1]), float(end[1])}
+        if bounds is not None:
+            xs.update((bounds[0], bounds[2]))
+            ys.update((bounds[1], bounds[3]))
         for left, bottom, right, top in relevant:
             xs.update((left, right))
             ys.update((bottom, top))
-        min_x, max_x = min(xs), max(xs)
-        min_y, max_y = min(ys), max(ys)
-        xs.update((min_x - 0.5, max_x + 0.5))
-        ys.update((min_y - 0.5, max_y + 0.5))
+        if bounds is None:
+            min_x, max_x = min(xs), max(xs)
+            min_y, max_y = min(ys), max(ys)
+            xs.update((min_x - 0.5, max_x + 0.5))
+            ys.update((min_y - 0.5, max_y + 0.5))
+        else:
+            xs = {value for value in xs if bounds[0] - 1e-8 <= value <= bounds[2] + 1e-8}
+            ys = {value for value in ys if bounds[1] - 1e-8 <= value <= bounds[3] + 1e-8}
         x_values = sorted(xs)
         y_values = sorted(ys)
         x_index = {value: index for index, value in enumerate(x_values)}
@@ -921,6 +977,9 @@ def _orthogonal_route_around_boxes(start: tuple[float, float], end: tuple[float,
         for left, bottom, right, top in relevant:
             corners.update(((float(left), float(bottom)), (float(left), float(top)),
                             (float(right), float(bottom)), (float(right), float(top))))
+        if bounds is not None:
+            corners.update(((bounds[0], bounds[1]), (bounds[0], bounds[3]),
+                            (bounds[2], bounds[1]), (bounds[2], bounds[3])))
         candidates = {(float(start[0]), float(start[1])), (float(end[0]), float(end[1])),
                       (float(start[0]), float(end[1])), (float(end[0]), float(start[1]))}
         candidates.update(corners)
@@ -930,7 +989,9 @@ def _orthogonal_route_around_boxes(start: tuple[float, float], end: tuple[float,
             candidates.add((x, float(start[1])))
             candidates.add((x, float(end[1])))
         candidates = {(round(x, 9), round(y, 9)) for x, y in candidates
-                      if not any(inside((x, y), box) for box in relevant)}
+                      if (bounds is None or bounds[0] - 1e-8 <= x <= bounds[2] + 1e-8 and
+                          bounds[1] - 1e-8 <= y <= bounds[3] + 1e-8) and
+                      not any(inside((x, y), box) for box in relevant)}
         candidates.add((round(float(start[0]), 9), round(float(start[1]), 9)))
         candidates.add((round(float(end[0]), 9), round(float(end[1]), 9)))
         by_y: dict[float, list[tuple[float, float]]] = {}
@@ -1123,7 +1184,9 @@ def _orthogonal_route_around_boxes(start: tuple[float, float], end: tuple[float,
 def _orthogonal_route_with_clearance_search(
         start: tuple[float, float], end: tuple[float, float],
         boxes: list[tuple[float, float, float, float]],
-        requested_clearance: float) -> tuple[list[list[float]], float, list[dict[str, Any]]]:
+        requested_clearance: float,
+        bounds: tuple[float, float, float, float] | None = None
+        ) -> tuple[list[list[float]], float, list[dict[str, Any]]]:
     """Find a route without collapsing a visible gap between separate wires."""
     minimum_clearance = 0.04
     requested = max(minimum_clearance, float(requested_clearance))
@@ -1134,7 +1197,8 @@ def _orthogonal_route_with_clearance_search(
     attempts: list[dict[str, Any]] = []
     for clearance in candidates:
         try:
-            route = _orthogonal_route_around_boxes(start, end, boxes, clearance=clearance)
+            route = _orthogonal_route_around_boxes(start, end, boxes, clearance=clearance,
+                                                   bounds=bounds)
             attempts.append({"clearance_in": clearance, "result": "routed"})
             return route, clearance, attempts
         except ValueError as exc:
@@ -1149,7 +1213,9 @@ def _orthogonal_route_with_endpoint_clearance_search(
         source_port: dict[str, Any], source_id: str,
         target_port: dict[str, Any], target_id: str,
         obstacles: list[tuple[str, tuple[float, float, float, float]]],
-        requested_clearance: float) -> tuple[list[list[float]], float, list[dict[str, Any]]]:
+        requested_clearance: float,
+        bounds: tuple[float, float, float, float] | None = None
+        ) -> tuple[list[list[float]], float, list[dict[str, Any]]]:
     """Search the endpoint exits and the middle route at the same clearance."""
     minimum_clearance = 0.04
     requested = max(minimum_clearance, float(requested_clearance))
@@ -1161,12 +1227,12 @@ def _orthogonal_route_with_endpoint_clearance_search(
     for clearance in candidates:
         try:
             start_path = _find_clear_endpoint_stub_path(
-                start, source_port, source_id, obstacles, clearance)
+                start, source_port, source_id, obstacles, clearance, bounds=bounds)
             end_path = _find_clear_endpoint_stub_path(
-                end, target_port, target_id, obstacles, clearance)
+                end, target_port, target_id, obstacles, clearance, bounds=bounds)
             middle = _orthogonal_route_around_boxes(
                 tuple(start_path[-1]), tuple(end_path[-1]),
-                [bbox for _, bbox in obstacles], clearance=clearance)
+                [bbox for _, bbox in obstacles], clearance=clearance, bounds=bounds)
             route = [*start_path, *middle[1:-1], *reversed(end_path)]
             attempts.append({"clearance_in": clearance, "result": "routed"})
             return route, clearance, attempts
@@ -1457,9 +1523,30 @@ def _deconflict_native_wire_routes(page_root: ET.Element,
     wire_by_id = {str(w.get("scene_id", "")): w for w in wires}
     order = {str(w.get("scene_id", "")): i for i, w in enumerate(wires)}
     ports = {str(p.get("scene_id", "")): p for p in plan.get("ports", [])}
+    raw_bounds = plan.get("page_bounds_in")
+    page_bounds = (tuple(float(value) for value in raw_bounds)
+                   if isinstance(raw_bounds, (list, tuple)) and len(raw_bounds) == 4 else None)
     shapes = _page_shapes_by_scene_id(page_root)
     precomputed_route_target: str | None = None
     precomputed_route: tuple[list[list[float]], float, list[dict[str, Any]]] | None = None
+
+    def route_signature(points: list[tuple[float, float]] | list[list[float]]) -> tuple[tuple[float, float], ...]:
+        compact: list[tuple[float, float]] = []
+        for raw_x, raw_y in points:
+            point = (round(float(raw_x), 6), round(float(raw_y), 6))
+            if compact and math.dist(compact[-1], point) <= 1e-6:
+                continue
+            if len(compact) >= 2:
+                first, middle = compact[-2], compact[-1]
+                if ((abs(first[0] - middle[0]) <= 1e-6 and
+                     abs(middle[0] - point[0]) <= 1e-6) or
+                    (abs(first[1] - middle[1]) <= 1e-6 and
+                     abs(middle[1] - point[1]) <= 1e-6)):
+                    compact[-1] = point
+                    continue
+            compact.append(point)
+        return tuple(compact)
+
     for _ in range(max_repairs):
         precomputed_route_target = None
         precomputed_route = None
@@ -1538,7 +1625,7 @@ def _deconflict_native_wire_routes(page_root: ET.Element,
                         str(candidate_wire.get("source_interface_id", "")),
                         candidate_target,
                         str(candidate_wire.get("target_interface_id", "")),
-                        candidate_blockers, candidate_clearance)
+                        candidate_blockers, candidate_clearance, bounds=page_bounds)
                     target_id = candidate_id
                     precomputed_route_target = candidate_id
                     precomputed_route = candidate_route
@@ -1604,7 +1691,7 @@ def _deconflict_native_wire_routes(page_root: ET.Element,
             return _orthogonal_route_with_endpoint_clearance_search(
                 start, end, source, str(wire.get("source_interface_id", "")),
                 target, str(wire.get("target_interface_id", "")), blockers,
-                requested_clearance=clearance)
+                requested_clearance=clearance, bounds=page_bounds)
 
         used_wire_fallback = False
         try:
@@ -1644,6 +1731,12 @@ def _deconflict_native_wire_routes(page_root: ET.Element,
                                  f"target_blockers={blockers(tuple(end))}; "
                                  f"with_wire_obstacles={primary_exc}; "
                                  f"without_wire_obstacles={fallback_exc}") from fallback_exc
+        if (route_signature(points) == route_signature(route) and
+                used >= float(wire.get("route_clearance_in", used)) - 1e-9):
+            raise ValueError(
+                f"Automatic wire conflict repair made no progress for {target_id}; "
+                f"conflict_kind={conflict_kind}; conflict="
+                f"{json.dumps(collision, ensure_ascii=False)}; route remains unchanged.")
         _write_native_wire_route_page_points(shape, route)
         wire["requested_route_clearance_in"] = clearance
         wire["route_clearance_in"] = used
@@ -1675,6 +1768,12 @@ def _parallel_route_endpoints(first: list[tuple[float, float]],
 def _native_wire_route_needs_reroute(shape: ET.Element, wire: dict[str, Any],
                                      plan: dict[str, Any]) -> bool:
     points = _native_wire_route_page_points(shape)
+    raw_bounds = plan.get("page_bounds_in")
+    if isinstance(raw_bounds, (list, tuple)) and len(raw_bounds) == 4:
+        left, bottom, right, top = (float(value) for value in raw_bounds)
+        if any(x < left - 1e-8 or y < bottom - 1e-8 or
+               x > right + 1e-8 or y > top + 1e-8 for x, y in points):
+            return True
     allowed = {str(value) for value in wire.get("allowed_obstacle_ids", [])}
     clearance = max(0.0, float(wire.get("route_clearance_in", 0.06)))
     for obstacle in plan.get("obstacles", []):
@@ -3734,7 +3833,9 @@ def _route_auto_line_annotations(annotations: list[dict[str, Any]],
                                  object_for_element: dict[str, str],
                                  subobject_for_element: dict[str, str],
                                  subobject_parent: dict[str, str],
-                                 interface_meta: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+                                 interface_meta: dict[str, dict[str, Any]] | None = None,
+                                 page_bounds: dict[str, float] | None = None,
+                                 connected_wires: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Route every line annotation around device, object, and text bounds."""
     summaries: list[dict[str, Any]] = []
     text_obstacles = [
@@ -3744,6 +3845,31 @@ def _route_auto_line_annotations(annotations: list[dict[str, Any]],
         if str(entry.get("kind", "text")) in {"text", "table"} and entry.get("bbox_page_in")
     ]
     all_obstacles = [*obstacles, *text_obstacles]
+    wire_exit_obstacles: list[dict[str, Any]] = []
+    if interface_meta and connected_wires:
+        port_plan = []
+        exit_side_by_interface: dict[str, str] = {}
+        for wire in connected_wires:
+            for interface_key, side_key in (("source_interface_id", "source_side"),
+                                            ("target_interface_id", "target_side")):
+                interface_id = str(wire.get(interface_key, ""))
+                side = str(wire.get(side_key, ""))
+                if interface_id and side:
+                    exit_side_by_interface[interface_id] = side
+        for interface_id, meta in interface_meta.items():
+            port_plan.append({"scene_id": str(interface_id),
+                              "center_x_page_in": float(meta["center_x_page_in"]),
+                              "center_y_page_in": float(meta["center_y_page_in"]),
+                              "width_in": float(meta["width_in"]),
+                              "height_in": float(meta["height_in"]),
+                              "rotation_deg": float(meta.get("rotation_deg", 0)),
+                              "side": exit_side_by_interface.get(str(interface_id),
+                                                                  str(meta.get("side", "")))} )
+        for scene_id, bbox in _native_interface_exit_obstacles(
+                {"ports": port_plan, "wires": connected_wires}):
+            wire_exit_obstacles.append({"scene_id": scene_id,
+                                        "bbox_page_in": list(bbox),
+                                        "kind": "wire_exit"})
     annotation_by_id = {str(entry.get("scene_id", "")): entry for entry in annotations
                         if str(entry.get("kind", "text")) in {"text", "table"}}
     for entry in annotations:
@@ -3759,16 +3885,28 @@ def _route_auto_line_annotations(annotations: list[dict[str, Any]],
         while parent_id:
             allowed.add(parent_id)
             parent_id = subobject_parent.get(parent_id, "")
+        source_interface = str(entry.get("source_interface_id", ""))
+        annotation_exit_obstacles = [item for item in wire_exit_obstacles
+                                     if str(item.get("scene_id", "")) !=
+                                     "interface_exit:" + source_interface]
         blocked_items = [item for item in all_obstacles
                          if str(item.get("scene_id", "")) not in allowed and
                          len(item.get("bbox_page_in", [])) == 4]
+        blocked_items.extend(annotation_exit_obstacles)
         blocked = [tuple(float(value) for value in item["bbox_page_in"])
                    for item in blocked_items]
         clearance = max(0.04, float(entry.get("route_clearance_in", 0.04)))
+        annotation_bounds = None
+        if page_bounds:
+            page_width = float(page_bounds.get("page_width_in", 0))
+            page_height = float(page_bounds.get("page_height_in", 0))
+            if page_width > 0 and page_height > 0:
+                annotation_bounds = (0.0, 0.0, page_width, page_height)
         target_text_id = str(entry.get("target_text_id", ""))
         target_text = annotation_by_id.get(target_text_id) if target_text_id else None
         if target_text_id and target_text is None:
             raise ValueError(f"Auto-routed annotation {scene_id} names missing target text {target_text_id!r}.")
+        target_text_reposition = None
 
         def move_anchor_to_clear_space(anchor: list[float], hint: list[float]) -> dict[str, Any] | None:
             """Move a free annotation endpoint out of blocked geometry when needed."""
@@ -3821,7 +3959,6 @@ def _route_auto_line_annotations(annotations: list[dict[str, Any]],
             return (box[0] - margin, box[1] - margin,
                     box[2] + margin, box[3] + margin)
 
-        source_interface = str(entry.get("source_interface_id", ""))
         source_frame = source_element + "_frame" if source_element else ""
         terminal_exit_items = [item for item in blocked_items
                                if str(item.get("scene_id", "")) in {source_interface, source_frame}]
@@ -3875,47 +4012,273 @@ def _route_auto_line_annotations(annotations: list[dict[str, Any]],
                         return False
                 return True
 
-            left, bottom, right, top = text_bbox
-            fractions = (0.10, 0.25, 0.50, 0.75, 0.90)
-            edge_candidates = [
-                [left + (right - left) * fraction, bottom] for fraction in fractions
-            ] + [
-                [left + (right - left) * fraction, top] for fraction in fractions
-            ] + [
-                [left, bottom + (top - bottom) * fraction] for fraction in fractions
-            ] + [
-                [right, bottom + (top - bottom) * fraction] for fraction in fractions
-            ]
             approach_distance = max(0.12, clearance + 0.08)
-            feasible_approaches: list[tuple[float, list[float], list[float], str]] = []
-            for candidate in edge_candidates:
-                target_point = [float(candidate[0]), float(candidate[1])]
-                target_side = min(
-                    (("left", abs(target_point[0] - left)),
-                     ("right", abs(target_point[0] - right)),
-                     ("bottom", abs(target_point[1] - bottom)),
-                     ("top", abs(target_point[1] - top))),
-                    key=lambda pair: pair[1])[0]
-                tangent_margin = (min(0.04, (top - bottom) * 0.25)
-                                  if target_side in {"left", "right"}
-                                  else min(0.04, (right - left) * 0.25))
-                if target_side in {"left", "right"}:
-                    target_point[1] = min(top - tangent_margin,
-                                          max(bottom + tangent_margin, target_point[1]))
-                    approach_point = [left - approach_distance, target_point[1]] if target_side == "left" \
-                                     else [right + approach_distance, target_point[1]]
-                else:
-                    target_point[0] = min(right - tangent_margin,
-                                          max(left + tangent_margin, target_point[0]))
-                    approach_point = [target_point[0], bottom - approach_distance] if target_side == "bottom" \
-                                     else [target_point[0], top + approach_distance]
-                if target_anchor_clear(target_point) and target_anchor_clear(approach_point):
-                    score = (math.dist(target_point, preferred_target_point) +
-                             0.05 * math.dist(target_point, previous_point))
-                    feasible_approaches.append((score, target_point, approach_point, target_side))
-            if not feasible_approaches:
-                raise ValueError(f"Auto-routed annotation {scene_id} has no clear edge/approach pair "
-                                 f"for target text {target_text_id}.")
+            def find_feasible_approaches(
+                    candidate_bbox: tuple[float, float, float, float]
+                    ) -> list[tuple[float, list[float], list[float], str]]:
+                left, bottom, right, top = candidate_bbox
+                fractions = (0.10, 0.25, 0.50, 0.75, 0.90)
+                edge_candidates = [
+                    [left + (right - left) * fraction, bottom] for fraction in fractions
+                ] + [
+                    [left + (right - left) * fraction, top] for fraction in fractions
+                ] + [
+                    [left, bottom + (top - bottom) * fraction] for fraction in fractions
+                ] + [
+                    [right, bottom + (top - bottom) * fraction] for fraction in fractions
+                ]
+                approaches: list[tuple[float, list[float], list[float], str]] = []
+                for candidate in edge_candidates:
+                    target_point = [float(candidate[0]), float(candidate[1])]
+                    target_side = min(
+                        (("left", abs(target_point[0] - left)),
+                         ("right", abs(target_point[0] - right)),
+                         ("bottom", abs(target_point[1] - bottom)),
+                         ("top", abs(target_point[1] - top))),
+                        key=lambda pair: pair[1])[0]
+                    tangent_margin = (min(0.04, (top - bottom) * 0.25)
+                                      if target_side in {"left", "right"}
+                                      else min(0.04, (right - left) * 0.25))
+                    if target_side in {"left", "right"}:
+                        target_point[1] = min(top - tangent_margin,
+                                              max(bottom + tangent_margin, target_point[1]))
+                        approach_point = [left - approach_distance, target_point[1]] if target_side == "left" \
+                                         else [right + approach_distance, target_point[1]]
+                    else:
+                        target_point[0] = min(right - tangent_margin,
+                                              max(left + tangent_margin, target_point[0]))
+                        approach_point = [target_point[0], bottom - approach_distance] if target_side == "bottom" \
+                                         else [target_point[0], top + approach_distance]
+                    if target_anchor_clear(target_point) and target_anchor_clear(approach_point):
+                        score = (math.dist(target_point, preferred_target_point) +
+                                 0.05 * math.dist(target_point, previous_point))
+                        approaches.append((score, target_point, approach_point, target_side))
+                return approaches
+
+            def routeable_approaches(
+                    candidates: list[tuple[float, list[float], list[float], str]]
+                    ) -> list[tuple[float, list[float], list[float], str]]:
+                # Only accept a direct orthogonal path for annotation leaders.
+                # A global visibility-graph detour can wrap around the page
+                # and create a wall that blocks unrelated network cables.
+                route_boxes = [expanded_item(item) for item in blocked_items
+                               if str(item.get("scene_id", "")) not in terminal_exit_ids and
+                               not (str(item.get("scene_id", "")) == target_obstacle_id)]
+                # Check one nearby target point on every side before choosing
+                # an edge. The closest point can be separated from its label
+                # by a wall even when another edge has a short, clear approach.
+                ranked_by_side: dict[str, tuple[float, list[float], list[float], str]] = {}
+                for row in sorted(candidates, key=lambda item: item[0]):
+                    ranked_by_side.setdefault(row[3], row)
+                origin = (float(route_waypoints[0][0]), float(route_waypoints[0][1]))
+
+                def direct_orthogonal_route(
+                        start: tuple[float, float], end: tuple[float, float]
+                        ) -> list[list[float]] | None:
+                    bends = ((start[0], end[1]), (end[0], start[1]))
+                    valid: list[list[list[float]]] = []
+                    for bend in bends:
+                        path: list[list[float]] = [[float(start[0]), float(start[1])]]
+                        if math.dist(path[0], bend) > 1e-8:
+                            path.append([float(bend[0]), float(bend[1])])
+                        if math.dist(path[-1], end) > 1e-8:
+                            path.append([float(end[0]), float(end[1])])
+                        if all(not _segment_enters_bbox(first, last, box, clearance=0.005)
+                               for first, last in zip(path, path[1:]) for box in route_boxes):
+                            valid.append(path)
+                    return min(valid, key=lambda path: sum(
+                        math.dist(first, last) for first, last in zip(path, path[1:])),
+                        default=None)
+
+                direct_candidates = []
+                for score, target_point, approach_point, side in ranked_by_side.values():
+                    first_path = direct_orthogonal_route(
+                        origin, (float(approach_point[0]), float(approach_point[1])))
+                    last_path = direct_orthogonal_route(
+                        (float(approach_point[0]), float(approach_point[1])),
+                        (float(target_point[0]), float(target_point[1])))
+                    if first_path is None or last_path is None:
+                        continue
+                    route_length = sum(math.dist(first, last)
+                                       for path in (first_path, last_path)
+                                       for first, last in zip(path, path[1:]))
+                    direct_candidates.append((route_length + 0.02 * score,
+                                              target_point, approach_point, side))
+                if direct_candidates:
+                    return sorted(direct_candidates, key=lambda row: row[0])
+                return []
+
+            feasible_approaches = routeable_approaches(
+                find_feasible_approaches(text_bbox))
+            direct_to_target = min((math.dist(route_waypoints[0], row[2]) +
+                                    math.dist(row[2], row[1]) for row in feasible_approaches),
+                                   default=math.inf)
+            excessive_detour = (bool(feasible_approaches) and
+                                feasible_approaches[0][0] > max(2.0, direct_to_target * 1.6))
+            reposition_target = not feasible_approaches or excessive_detour
+            baseline_placement_cost = (feasible_approaches[0][0]
+                                       if feasible_approaches else math.inf)
+            if reposition_target:
+                # If every approach is blocked, or the only clear route makes
+                # a large detour, move the editable label within its owner and
+                # compare actual route lengths before accepting a new position.
+                own_text_obstacle = next((item for item in blocked_items
+                                          if str(item.get("scene_id", "")) == target_obstacle_id), None)
+                owner_boxes = [tuple(float(value) for value in item["bbox_page_in"])
+                               for item in all_obstacles
+                               if str(item.get("scene_id", "")) in allowed and
+                               len(item.get("bbox_page_in", [])) == 4 and
+                               _rect_contains(tuple(float(value) for value in item["bbox_page_in"]),
+                                              text_bbox, tol=0.005)]
+                owner_box = min(owner_boxes, key=lambda box: (box[2] - box[0]) * (box[3] - box[1])) \
+                    if owner_boxes else None
+                has_owner_frame = owner_box is not None
+                if owner_box is None:
+                    # Free-standing PDF callouts have no owning object frame.
+                    # Give them a bounded placement region around their source
+                    # and current label so a clear edge can still be found.
+                    if page_bounds:
+                        page_width = float(page_bounds.get("page_width_in", 0.0))
+                        page_height = float(page_bounds.get("page_height_in", 0.0))
+                        owner_box = (0.1, 0.1, page_width - 0.1, page_height - 0.1) \
+                            if page_width > 0 and page_height > 0 else None
+                    if owner_box is None:
+                        anchor_x, anchor_y = route_waypoints[0]
+                        owner_box = (min(text_bbox[0], anchor_x) - 3.0,
+                                     min(text_bbox[1], anchor_y) - 3.0,
+                                     max(text_bbox[2], anchor_x) + 3.0,
+                                     max(text_bbox[3], anchor_y) + 3.0)
+                if own_text_obstacle is not None and owner_box is not None:
+                    original_box = text_bbox
+                    width, height = original_box[2] - original_box[0], original_box[3] - original_box[1]
+                    fine_step = 0.05
+                    page_box = ((0.0, 0.0,
+                                 float(page_bounds.get("page_width_in", 0.0)),
+                                 float(page_bounds.get("page_height_in", 0.0)))
+                                if page_bounds else None)
+                    # Keep the annotation inside its owner when possible. If
+                    # its ports and callouts fill that region, allow a nearby
+                    # position just outside the owner, still on-page and still
+                    # connected to the same target text by the routed leader.
+                    near_box = (owner_box[0] - 0.5, owner_box[1] - 0.5,
+                                owner_box[2] + 0.5, owner_box[3] + 0.5)
+                    scopes = [(owner_box, 1.5), (near_box, 3.0)]
+                    if page_box and page_box[2] > 0 and page_box[3] > 0:
+                        scopes = [(owner_box, 1.5),
+                                  ((max(0.1, near_box[0]), max(0.1, near_box[1]),
+                                    min(page_box[2] - 0.1, near_box[2]),
+                                    min(page_box[3] - 0.1, near_box[3])), 3.0)]
+                    best_placement = None
+                    best_placement_cost = baseline_placement_cost
+                    seen_offsets: set[tuple[float, float]] = set()
+                    for search_box, max_shift in scopes:
+                        origin_x, origin_y = route_waypoints[0]
+                        original_center_x = (original_box[0] + original_box[2]) / 2
+                        original_center_y = (original_box[1] + original_box[3]) / 2
+                        offset_set: set[tuple[float, float]] = set()
+                        # Coarse grid covers the local owner area without
+                        # enumerating thousands of 0.05-in translations.
+                        coarse_step = 0.25
+                        coarse_count = int(math.ceil(max_shift / coarse_step))
+                        for ix in range(-coarse_count, coarse_count + 1):
+                            for iy in range(-coarse_count, coarse_count + 1):
+                                dx, dy = ix * coarse_step, iy * coarse_step
+                                if (dx or dy) and math.hypot(dx, dy) <= max_shift + 1e-9:
+                                    offset_set.add((dx, dy))
+                        # Add fine candidates around positions that place the
+                        # note just above, below, left, or right of its leader
+                        # source. These solve narrow gaps between object frames.
+                        min_cx = search_box[0] + width / 2 + 0.005
+                        max_cx = search_box[2] - width / 2 - 0.005
+                        min_cy = search_box[1] + height / 2 + 0.005
+                        max_cy = search_box[3] - height / 2 - 0.005
+                        if min_cx <= max_cx and min_cy <= max_cy:
+                            clamp = lambda value, low, high: min(high, max(low, value))
+                            preferred_centers: list[tuple[float, float]] = []
+                            for gap in (0.12, 0.25, 0.5, 1.0, 1.5, 2.0, 2.5):
+                                preferred_centers.extend((
+                                    (origin_x, origin_y - height / 2 - gap),
+                                    (origin_x, origin_y + height / 2 + gap),
+                                    (origin_x - width / 2 - gap, origin_y),
+                                    (origin_x + width / 2 + gap, origin_y),
+                                ))
+                            for center_x, center_y in preferred_centers:
+                                center_x = clamp(center_x, min_cx, max_cx)
+                                center_y = clamp(center_y, min_cy, max_cy)
+                                for ix in range(-2, 3):
+                                    for iy in range(-2, 3):
+                                        candidate_x = center_x + ix * fine_step
+                                        candidate_y = center_y + iy * fine_step
+                                        dx = candidate_x - original_center_x
+                                        dy = candidate_y - original_center_y
+                                        if math.hypot(dx, dy) <= max_shift + 1e-9:
+                                            offset_set.add((round(dx, 6), round(dy, 6)))
+                        offsets = list(offset_set)
+                        offsets.sort(key=lambda pair: (
+                            math.dist((original_center_x + pair[0], original_center_y + pair[1]),
+                                      (origin_x, origin_y)) + 0.3 * math.hypot(*pair),
+                            math.hypot(*pair), pair[1], pair[0]))
+                        positions_checked = 0
+                        for dx, dy in offsets:
+                            offset_key = (round(dx, 6), round(dy, 6))
+                            if offset_key in seen_offsets:
+                                continue
+                            candidate_box = (original_box[0] + dx, original_box[1] + dy,
+                                             original_box[2] + dx, original_box[3] + dy)
+                            if not _rect_contains(search_box, candidate_box, tol=-0.005):
+                                continue
+                            if page_box and (candidate_box[0] < page_box[0] + 0.1 or
+                                             candidate_box[1] < page_box[1] + 0.1 or
+                                             candidate_box[2] > page_box[2] - 0.1 or
+                                             candidate_box[3] > page_box[3] - 0.1):
+                                continue
+                            anchor_x, anchor_y = route_waypoints[0]
+                            if (candidate_box[0] - 0.01 <= anchor_x <= candidate_box[2] + 0.01 and
+                                    candidate_box[1] - 0.01 <= anchor_y <= candidate_box[3] + 0.01):
+                                continue
+                            if any(_rect_clearance(candidate_box,
+                                                   tuple(float(value) for value in item["bbox_page_in"]))
+                                   < item_clearance(item) - 1e-8
+                                   for item in blocked_items
+                                   if str(item.get("scene_id", "")) != target_obstacle_id):
+                                continue
+                            # An offset outside the owner is invalid in the
+                            # first scope but may be valid in the nearby scope.
+                            # Mark only candidates that reached route scoring,
+                            # otherwise the first scope suppresses that retry.
+                            seen_offsets.add(offset_key)
+                            # Count only valid free placements. Counting a
+                            # few offsets before collision checks can
+                            # spend the whole search budget on labels that are
+                            # still on top of titles, devices, or other notes.
+                            positions_checked += 1
+                            if positions_checked > 4:
+                                break
+                            candidate_approaches = routeable_approaches(
+                                find_feasible_approaches(candidate_box))
+                            if candidate_approaches:
+                                placement_cost = candidate_approaches[0][0] + 0.3 * math.hypot(dx, dy)
+                                if placement_cost < best_placement_cost - 0.05:
+                                    best_placement_cost = placement_cost
+                                    best_placement = (candidate_box, candidate_approaches)
+                        # Also search just outside the immediate owner when
+                        # its best internal placement still forces a long
+                        # leader around a wall. Compare both scopes by the
+                        # same route-length cost before choosing.
+                    if best_placement is not None:
+                        text_bbox, feasible_approaches = best_placement
+                        target_text["bbox_page_in"] = list(text_bbox)
+                        own_text_obstacle["bbox_page_in"] = list(text_bbox)
+                        target_text_reposition = {
+                            "from_bbox_page_in": list(original_box),
+                            "to_bbox_page_in": list(text_bbox),
+                            "kept_inside_owner": (_rect_contains(owner_box, text_bbox, tol=0.005)
+                                                  if has_owner_frame else None),
+                        }
+                if not feasible_approaches:
+                    raise ValueError(f"Auto-routed annotation {scene_id} has no clear edge/approach pair "
+                                     f"for target text {target_text_id}; automatic label relocation found no "
+                                     "clear on-page position near its owner.")
             _, target_point, approach_point, target_side = min(feasible_approaches, key=lambda row: row[0])
             route_waypoints = [route_waypoints[0], approach_point, target_point]
             entry["_route_target_text_id"] = target_text_id
@@ -3934,7 +4297,7 @@ def _route_auto_line_annotations(annotations: list[dict[str, Any]],
             try:
                 source_exit_path = _find_clear_endpoint_stub_path(
                     tuple(route_waypoints[0]), source_port, source_interface,
-                    source_blockers, clearance=clearance)
+                    source_blockers, clearance=clearance, bounds=annotation_bounds)
             except ValueError as exc:
                 raise ValueError(f"Auto-routed annotation {scene_id} cannot leave source "
                                  f"interface {source_interface} without crossing a block: {exc}") from exc
@@ -3999,7 +4362,8 @@ def _route_auto_line_annotations(annotations: list[dict[str, Any]],
             end_point = (float(last[0]), float(last[1]))
             try:
                 leg = _orthogonal_route_around_boxes(
-                    start_point, end_point, leg_blocked, clearance=0.0)
+                    start_point, end_point, leg_blocked, clearance=0.0,
+                    bounds=annotation_bounds)
             except ValueError as exc:
                 blocked_ids = []
                 for item in blocked_items:
@@ -4086,6 +4450,7 @@ def _route_auto_line_annotations(annotations: list[dict[str, Any]],
                           "start_anchor_adjustment": start_anchor_adjustment,
                           "end_anchor_adjustment": end_anchor_adjustment,
                           "target_text_id": target_text_id or None,
+                          "target_text_reposition": target_text_reposition,
                           "target_point_page_in": entry.get("_route_target_point_page_in"),
                           "target_approach_side": entry.get("_route_target_approach_side"),
                           "skipped_blocked_waypoints": skipped_waypoints,
@@ -4658,7 +5023,8 @@ def build_network_page(input_vsdx: str, output_vsdx: str, page_name: str,
 
             auto_route_summaries = _route_auto_line_annotations(
                 annotations, obstacles, object_for_element,
-                subobject_for_element, subobject_parent, interface_meta)
+                subobject_for_element, subobject_parent, interface_meta, page_bounds,
+                connected_wires=wire_plan)
             annotation_count = 0
             for entry in annotations:
                 annotation_count += _draw_annotation(page, entry)
@@ -4695,7 +5061,9 @@ def build_network_page(input_vsdx: str, output_vsdx: str, page_name: str,
                                   "width_in": meta["width_in"], "height_in": meta["height_in"],
                                   "rotation_deg": meta["rotation_deg"], "side": meta.get("side")})
             plan = {"page_name": page_name, "ports": port_plan, "wires": wire_plan,
-                    "obstacles": obstacles}
+                    "obstacles": obstacles,
+                    "page_bounds_in": [0.0, 0.0, float(page_bounds["page_width_in"]),
+                                       float(page_bounds["page_height_in"])]}
             route_plan_dump = os.environ.get("VISIO_SCHEME_ROUTE_PLAN_DUMP", "").strip()
             if route_plan_dump:
                 dump_path = Path(route_plan_dump).expanduser().resolve()
