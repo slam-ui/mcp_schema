@@ -1326,6 +1326,26 @@ def norm_label(s: str) -> str:
     return re.sub(r"\s+", " ", s.casefold().strip())
 
 
+def source_topology_status_from_inventory(inventory: dict[str, Any] | None,
+                                          filenames: list[str]) -> str:
+    if not inventory or not filenames:
+        return "not_verified_without_inventory_or_manual_pdf_review"
+    statuses: list[str] = []
+    for filename in filenames:
+        data = inventory.get(filename) or inventory.get(Path(filename).stem)
+        if not isinstance(data, dict):
+            return "not_verified_without_inventory_or_manual_pdf_review"
+        status = str(data.get("source_review_status", "")).casefold()
+        if status not in {"manual_checked", "synthetic_fixture"}:
+            return "not_verified_without_inventory_or_manual_pdf_review"
+        statuses.append(status)
+    if all(status == "manual_checked" for status in statuses):
+        return "manually_checked_source_summary"
+    if all(status == "synthetic_fixture" for status in statuses):
+        return "synthetic_fixture_not_source_verified"
+    return "mixed_or_unverified_source_inventory"
+
+
 def source_for_file(stem: str, source_dir: Path | None) -> str:
     if not source_dir or not source_dir.exists():
         return ""
@@ -1361,7 +1381,8 @@ def write_outputs(auditor: Auditor, out_dir: Path, input_dir: Path) -> None:
         "severity_counts": dict(severities),
         "counts_by_rule": dict(sorted(counts.items())),
         "structural_status": "failed" if severities["error"] else "partial" if severities["warning"] else "passed",
-        "source_topology_status": "not_verified_without_inventory_or_manual_pdf_review",
+        "source_topology_status": source_topology_status_from_inventory(
+            auditor.inventory, sorted({x["file"] for x in auditor.page_summaries})),
         "visual_status": "manual_review_required",
         "page_summaries": auditor.page_summaries,
         "findings": [asdict(f) for f in auditor.findings],
@@ -1372,7 +1393,8 @@ def write_outputs(auditor: Auditor, out_dir: Path, input_dir: Path) -> None:
     lines = ["# QA схем L2/L3", "", f"Вход: `{input_dir.resolve()}`", "",
              f"Проверено файлов: **{data['files_audited']}**; страниц: **{data['pages_audited']}**.",
              f"Результат структурной проверки: **{data['structural_status']}**; ошибок: **{severities['error']}**, предупреждений: **{severities['warning']}**.",
-             "", "Топология, полнота данных относительно PDF и визуальная читаемость требуют отдельного сравнения с источником; скрипт не делает OCR и не подтверждает их автоматически.",
+             "", f"Статус исходной сводки: **{data['source_topology_status']}**. Он отражает только явную отметку в ведомости и сам по себе не подтверждает содержимое PDF.",
+             "Визуальная проверка итогового рендера остается обязательной; скрипт не делает OCR и не подтверждает топологию по растру автоматически.",
              "", "## Найдено по правилам", ""]
     if counts:
         lines += ["| Правило | Найдено |", "|---|---:|"]

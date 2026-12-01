@@ -13,7 +13,7 @@ Set `VISIO_SCHEME_PYTHON` to the Python executable for the Visio MCP environment
 
 ## Build a complete book
 
-Prepare one reviewed summary for every PDF page. L2 summaries use `L2 лист N` with the original PDF page number. The last PDF page uses `L3`.
+Prepare one reviewed summary for every PDF page. Set `source.review_status` to `manual_checked` only after visually checking every object, label, interface, and wire against that PDF page. Use `synthetic_fixture` only for generated tests. L2 summaries use `L2 лист N` with the original PDF page number. The last PDF page uses `L3`.
 
 ```powershell
 python pipeline\build_scheme_book_from_summaries.py `
@@ -21,7 +21,7 @@ python pipeline\build_scheme_book_from_summaries.py `
   --output .\output\scheme.vsdx
 ```
 
-The builder rejects missing pages, duplicate page numbers, mismatched source PDFs and invalid geometry before writing a VSDX. It makes a local clean copy of the input template, preserving embedded Visio masters, then builds and QA-checks each page in order. The final book is ordered L2 pages first and L3 last. Automatic device placement is limited to a 1.5 in local search, and cable routes keep at least 0.04 in clearance. Auxiliary lines are rerouted around blocked geometry, and their endpoint or text approach corrections are recorded in the build report. If no safe route exists, the builder reports the blockers instead of moving a device across the page or squeezing wires together. Existing files are never overwritten.
+The builder rejects missing pages, duplicate page numbers, mismatched source PDFs, unreviewed summaries, and invalid geometry before writing a VSDX. It makes a local clean copy of the input template, preserving embedded Visio masters, then builds and QA-checks each page in order. The final book is ordered L2 pages first and L3 last. A real-source build reports `built_pending_visual_review` until the rendered sheets have been visually checked; generated tests report `synthetic_test_complete`. Automatic device placement is limited to a 1.5 in local search, and cable routes keep at least 0.04 in clearance. Auxiliary lines are rerouted around blocked geometry, and their endpoint or text approach corrections are recorded in the build report. If no safe route exists, the builder reports the blockers instead of moving a device across the page or squeezing wires together. Existing files are never overwritten.
 
 For one-page iteration, run `pipeline\build_scheme_from_summary.py summary.json`. It clears only the page described by that summary, checks that page, and reports that other template pages are still pending.
 

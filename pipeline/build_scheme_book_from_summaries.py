@@ -39,6 +39,21 @@ def require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def classify_book_status(source_review_statuses: list[str], error_count: int,
+                         warning_count: int, render_failed: bool) -> str:
+    if error_count:
+        return "built_with_qa_errors"
+    if warning_count:
+        return "built_with_qa_warnings"
+    if render_failed:
+        return "render_failed"
+    if source_review_statuses and all(status == "synthetic_fixture" for status in source_review_statuses):
+        return "synthetic_test_complete"
+    if source_review_statuses and all(status == "manual_checked" for status in source_review_statuses):
+        return "built_pending_visual_review"
+    return "source_review_status_mismatch"
+
+
 def pdf_page_count(pdf: Path, python_exe: Path) -> int:
     result = subprocess.run(["pdfinfo", str(pdf)], capture_output=True,
                             text=True, encoding="utf-8", errors="replace", timeout=60)
@@ -99,6 +114,10 @@ def validate_book_inputs(summary_paths: list[Path], python_exe: Path,
     require(len(template_paths) == 1, "Все сводки книги должны использовать один исходный шаблон VSDX")
     pdf, template = next(iter(pdf_paths)), next(iter(template_paths))
     count = pdf_page_count(pdf, python_exe)
+    review_statuses = {str(row["summary"]["source"].get("review_status", "pending")).casefold()
+                       for row in rows}
+    require(len(review_statuses) == 1,
+            "Все сводки книги должны иметь один статус проверки источника: manual_checked или synthetic_fixture")
     require(len(rows) == count, f"Для полной книги нужна сводка на каждую страницу PDF: страниц {count}, сводок {len(rows)}")
     source_sha = sha256_file(pdf)
     page_numbers = [row["summary"]["source"]["page"] for row in rows]
@@ -145,11 +164,19 @@ def main() -> int:
     summary_paths = [p.expanduser().resolve(strict=True) for p in args.summaries]
     run_dir = output.parent / (output.stem + "_build")
     rows, pdf, initial_template, pdf_count = validate_book_inputs(summary_paths, python_exe, output, run_dir)
+    review_statuses = {str(row["summary"]["source"]["review_status"]).casefold()
+                       for row in rows}
     run_dir.mkdir(parents=True)
     steps_dir = run_dir / "steps"
     steps_dir.mkdir()
     report: dict[str, Any] = {
         "status": "building", "source_pdf": str(pdf), "source_sha256": sha256_file(pdf),
+        "source_review_statuses": sorted({str(row["summary"]["source"]["review_status"]).casefold()
+                                           for row in rows}),
+        "source_topology_status": "manually_checked_source_summary" if all(
+            row["summary"]["source"]["review_status"] == "manual_checked" for row in rows)
+            else "synthetic_fixture_not_source_verified",
+        "visual_status": "manual_review_required",
         "source_page_count": pdf_count, "initial_template_vsdx": str(initial_template),
         "output_vsdx": str(output), "local_ai_used": False,
         "summaries": [str(row["path"]) for row in rows], "page_builds": [], "steps": {},
@@ -189,7 +216,8 @@ def main() -> int:
             pass
         if proc.returncode == 0 and step_output.is_file():
             page_inventory_path = step_dir / "inventory.json"
-            page_inventory_path.write_text(json.dumps({step_output.name: {"pages": {
+            page_inventory_path.write_text(json.dumps({step_output.name: {
+                "source_review_status": summary["source"]["review_status"], "pages": {
                 summary["page_name"]: {"device_count": len(summary["elements"]),
                                        "devices": [str(item["label"]) for item in summary["elements"]]}}}},
                 ensure_ascii=False, indent=2), encoding="utf-8")
@@ -229,7 +257,9 @@ def main() -> int:
         if rendered.returncode:
             report["status"] = "render_failed"
     inventory_path = run_dir / "inventory.json"
-    inventory_path.write_text(json.dumps({output.name: {"pages": inventory_pages}}, ensure_ascii=False, indent=2), encoding="utf-8")
+    inventory_path.write_text(json.dumps({output.name: {
+        "source_review_status": next(iter(review_statuses)), "pages": inventory_pages}},
+        ensure_ascii=False, indent=2), encoding="utf-8")
     qa_dir = run_dir / "full_qa"
     qa_args = [str(python_exe), str(QA), "--input", str(output), "--output", str(qa_dir),
                "--sources", str(pdf.parent), "--inventory", str(inventory_path)]
@@ -242,17 +272,19 @@ def main() -> int:
     if (qa_dir / "qa_report.json").is_file():
         report["steps"]["qa"]["summary"] = json.loads((qa_dir / "qa_report.json").read_text(encoding="utf-8"))
     counts = report["steps"]["qa"].get("summary", {}).get("severity_counts", {})
-    if qa.returncode or counts.get("error", 0):
-        report["status"] = "built_with_qa_errors"
-    elif counts.get("warning", 0):
-        report["status"] = "built_with_qa_warnings"
-    elif report["status"] != "render_failed":
-        report["status"] = "complete"
+    report["source_topology_status"] = report["steps"]["qa"].get("summary", {}).get(
+        "source_topology_status", report["source_topology_status"])
+    report["visual_status"] = report["steps"]["qa"].get("summary", {}).get(
+        "visual_status", "manual_review_required")
+    report["status"] = classify_book_status(
+        [str(row["summary"]["source"]["review_status"]).casefold() for row in rows],
+        counts.get("error", 0) + (1 if qa.returncode else 0),
+        counts.get("warning", 0), report.get("status") == "render_failed")
     report["elapsed_seconds"] = round(time.monotonic() - started, 2)
     report_path = run_dir / "pipeline_book_report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Pipeline status: {report['status']}; output: {output}; report: {report_path}")
-    return 0 if report["status"] == "complete" else 4
+    return 0 if report["status"] in {"complete", "built_pending_visual_review", "synthetic_test_complete"} else 4
 
 
 if __name__ == "__main__":

@@ -13,10 +13,41 @@ sys.path.insert(0, str(ROOT / "pipeline"))
 
 import server  # noqa: E402
 from pipeline import build_scheme_from_summary as scheme_builder  # noqa: E402
+from pipeline import build_scheme_book_from_summaries as book_builder  # noqa: E402
 from pipeline import qa_visio_rules as qa_rules  # noqa: E402
 
 
 class LayoutGuardrailTests(unittest.TestCase):
+    def test_summary_requires_explicit_source_review_before_build(self) -> None:
+        with self.assertRaisesRegex(ValueError, "source.review_status"):
+            scheme_builder.validate_source_review_status({"review_status": "pending"})
+
+        self.assertEqual(
+            scheme_builder.validate_source_review_status({"review_status": "manual_checked"}),
+            "manual_checked")
+        self.assertEqual(
+            scheme_builder.validate_source_review_status({"review_status": "synthetic_fixture"}),
+            "synthetic_fixture")
+
+    def test_book_build_status_keeps_real_sheets_pending_visual_review(self) -> None:
+        self.assertEqual(book_builder.classify_book_status(["manual_checked"], 0, 0, False),
+                         "built_pending_visual_review")
+        self.assertEqual(book_builder.classify_book_status(["synthetic_fixture"], 0, 0, False),
+                         "synthetic_test_complete")
+        self.assertEqual(book_builder.classify_book_status(["manual_checked"], 1, 0, False),
+                         "built_with_qa_errors")
+
+    def test_qa_source_status_requires_explicit_reviewed_inventory(self) -> None:
+        self.assertEqual(qa_rules.source_topology_status_from_inventory(
+            {"scheme.vsdx": {"pages": {}}}, ["scheme.vsdx"]),
+            "not_verified_without_inventory_or_manual_pdf_review")
+        self.assertEqual(qa_rules.source_topology_status_from_inventory(
+            {"scheme.vsdx": {"source_review_status": "manual_checked", "pages": {}}},
+            ["scheme.vsdx"]), "manually_checked_source_summary")
+        self.assertEqual(qa_rules.source_topology_status_from_inventory(
+            {"scheme.vsdx": {"source_review_status": "synthetic_fixture", "pages": {}}},
+            ["scheme.vsdx"]), "synthetic_fixture_not_source_verified")
+
     def test_summary_builder_moves_subobject_and_all_ports_below_owner_title(self) -> None:
         summary = {
             "canvas_size_in": [20.0, 10.0],

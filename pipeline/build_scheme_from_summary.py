@@ -1090,6 +1090,13 @@ def require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def validate_source_review_status(source: dict[str, Any]) -> str:
+    status = str(source.get("review_status", "pending")).strip().casefold()
+    require(status in {"manual_checked", "synthetic_fixture"},
+            "source.review_status must be 'manual_checked' after verifying every source object, label, interface, and wire against the PDF; use 'synthetic_fixture' only for generated tests")
+    return status
+
+
 def box(value: Any, name: str) -> list[float]:
     require(isinstance(value, list) and len(value) == 4, f"{name}: expected [left, top, right, bottom]")
     values = [float(v) for v in value]
@@ -1122,6 +1129,7 @@ def validate(summary: dict[str, Any]) -> tuple[Path, Path, Path, float, float]:
         require(key in summary, f"Missing summary field: {key}")
     src = summary["source"]
     require(isinstance(src, dict), "source must be an object")
+    source_review_status = validate_source_review_status(src)
     pdf = Path(str(src.get("pdf", ""))).expanduser().resolve(strict=True)
     template = Path(str(summary["template_vsdx"])).expanduser().resolve(strict=True)
     output = Path(str(summary["output_vsdx"])).expanduser().resolve()
@@ -1338,7 +1346,8 @@ def main() -> int:
         "source_page": summary["source"]["page"], "template_vsdx": str(template),
         "cleaned_template_vsdx": str(cleaned_template), "template_cleanup": template_cleanup, "output_vsdx": str(output),
         "canvas_size_in": [page_w, page_h], "source_page_size_pt": summary["source"]["page_size_pt"],
-        "local_ai_used": False, "payload": str(payload_path),
+        "local_ai_used": False, "source_review_status": source_review_status,
+        "payload": str(payload_path),
         "normalized_summary": str(normalized_summary_path),
         "text_normalizations": text_normalizations,
         "layout_corrections": layout_corrections,
@@ -1365,7 +1374,7 @@ def main() -> int:
                        timeout=300, label="Visio PNG render")
         report["steps"]["render"] = {"exit_code": rendered.returncode, "stdout": rendered.stdout, "stderr": rendered.stderr}
     inventory_path = run_dir / "inventory.json"
-    inventory = {output.name: {"pages": {summary["page_name"]: {
+    inventory = {output.name: {"source_review_status": source_review_status, "pages": {summary["page_name"]: {
         "device_count": len(summary["elements"]), "devices": [str(x["label"]) for x in summary["elements"]]}}}}
     inventory_path.write_text(json.dumps(inventory, ensure_ascii=False, indent=2), encoding="utf-8")
     qa_dir = run_dir / "structural_qa"

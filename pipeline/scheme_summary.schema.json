@@ -8,11 +8,12 @@
     "format_version": {"const": 1},
     "source": {
       "type": "object",
-      "required": ["pdf", "page", "page_size_pt"],
+      "required": ["pdf", "page", "page_size_pt", "review_status"],
       "properties": {
         "pdf": {"type": "string", "pattern": "\\.[Pp][Dd][Ff]$"},
         "page": {"type": "integer", "minimum": 1},
         "page_size_pt": {"$ref": "#/$defs/positivePair"},
+        "review_status": {"enum": ["pending", "manual_checked", "synthetic_fixture"]},
         "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
         "notes": {"type": "string"}
       },
