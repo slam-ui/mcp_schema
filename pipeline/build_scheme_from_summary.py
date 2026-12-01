@@ -1090,10 +1090,11 @@ def require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def validate_source_review_status(source: dict[str, Any]) -> str:
+def validate_source_review_status(source: dict[str, Any], *, allow_pending: bool = False) -> str:
     status = str(source.get("review_status", "pending")).strip().casefold()
-    require(status in {"manual_checked", "synthetic_fixture"},
-            "source.review_status must be 'manual_checked' after verifying every source object, label, interface, and wire against the PDF; use 'synthetic_fixture' only for generated tests")
+    accepted = {"manual_checked", "synthetic_fixture"} | ({"pending"} if allow_pending else set())
+    require(status in accepted,
+            "source.review_status must be 'manual_checked' after verifying every source object, label, interface, and wire against the PDF; use 'pending' only with --allow-unreviewed for draft builds, and 'synthetic_fixture' only for generated tests")
     return status
 
 
@@ -1113,29 +1114,33 @@ def source_review_item_ids(summary: dict[str, Any]) -> list[str]:
 
 
 def validate_source_review_inventory(source: dict[str, Any], summary: dict[str, Any],
-                                     status: str | None = None) -> list[str]:
+                                     status: str | None = None, *,
+                                     allow_pending: bool = False) -> list[str]:
     """Require a manual review receipt for each page entity before accepting a real source."""
-    status = status or validate_source_review_status(source)
+    status = status or validate_source_review_status(source, allow_pending=allow_pending)
     if status == "synthetic_fixture":
         return []
     expected = source_review_item_ids(summary)
     reviewed = source.get("reviewed_ids")
+    if status == "pending" and reviewed is None:
+        return []
     require(isinstance(reviewed, list),
-            "source.reviewed_ids must enumerate every reviewed object, subobject, element, interface, link, and annotation")
+            "source.reviewed_ids must enumerate reviewed object, subobject, element, interface, link, and annotation IDs")
     normalized = [str(value).strip() for value in reviewed]
     require(all(normalized), "source.reviewed_ids cannot contain empty IDs")
     require(len(normalized) == len(set(normalized)), "source.reviewed_ids contains duplicate IDs")
     expected_set, reviewed_set = set(expected), set(normalized)
-    missing = sorted(expected_set - reviewed_set)
     extra = sorted(reviewed_set - expected_set)
+    missing = sorted(expected_set - reviewed_set) if status == "manual_checked" else []
     if missing or extra:
         details = []
         if missing:
             details.append(f"missing {len(missing)}: {', '.join(missing[:8])}")
         if extra:
             details.append(f"unexpected {len(extra)}: {', '.join(extra[:8])}")
-        require(False, "source.reviewed_ids must exactly match all page summary IDs (" + "; ".join(details) + ")")
-    return expected
+        requirement = "exactly match all page summary IDs" if status == "manual_checked" else "contain only IDs from the page summary"
+        require(False, "source.reviewed_ids must " + requirement + " (" + "; ".join(details) + ")")
+    return expected if status == "manual_checked" else sorted(reviewed_set)
 
 
 def box(value: Any, name: str) -> list[float]:
@@ -1164,13 +1169,13 @@ def to_page_point(value: Any, name: str, width: float, height: float) -> list[fl
     return [x * width, (1 - y) * height]
 
 
-def validate(summary: dict[str, Any]) -> tuple[Path, Path, Path, float, float]:
+def validate(summary: dict[str, Any], *, allow_pending: bool = False) -> tuple[Path, Path, Path, float, float]:
     require(summary.get("format_version") == 1, "format_version must equal 1")
     for key in ("source", "template_vsdx", "output_vsdx", "page_name", "canvas_size_in", "objects", "subobjects", "elements", "links", "annotations"):
         require(key in summary, f"Missing summary field: {key}")
     src = summary["source"]
     require(isinstance(src, dict), "source must be an object")
-    source_review_status = validate_source_review_status(src)
+    source_review_status = validate_source_review_status(src, allow_pending=allow_pending)
     pdf = Path(str(src.get("pdf", ""))).expanduser().resolve(strict=True)
     template = Path(str(summary["template_vsdx"])).expanduser().resolve(strict=True)
     output = Path(str(summary["output_vsdx"])).expanduser().resolve()
@@ -1197,7 +1202,7 @@ def validate(summary: dict[str, Any]) -> tuple[Path, Path, Path, float, float]:
     for key in ("objects", "subobjects", "elements", "links", "annotations"):
         require(isinstance(summary[key], list), f"{key} must be an array")
     require(summary["elements"], "At least one physical network element is required")
-    validate_source_review_inventory(src, summary, source_review_status)
+    validate_source_review_inventory(src, summary, source_review_status, allow_pending=allow_pending)
 
     ids: set[str] = set()
     interface_ids: set[str] = set()
@@ -1364,18 +1369,20 @@ def main() -> int:
     parser.add_argument("--build-timeout", type=int, default=1800)
     parser.add_argument("--skip-render", action="store_true", help="Build and run structural QA without PNG rendering")
     parser.add_argument("--all-pages-qa", action="store_true", help="Audit the entire template; default checks only the page described by this summary")
+    parser.add_argument("--allow-unreviewed", action="store_true",
+                        help="Build a draft from a pending source summary without marking source content as verified")
     args = parser.parse_args()
     summary_path = args.summary.expanduser().resolve(strict=True)
     raw_summary = read_json(summary_path)
     summary, text_normalizations = normalize_summary_text(raw_summary)
     validate_json_schema(summary)
-    validate(summary)
+    validate(summary, allow_pending=args.allow_unreviewed)
     layout_corrections = repair_embedded_title_collisions(summary)
     validate_json_schema(summary)
-    pdf, template, output, page_w, page_h = validate(summary)
+    pdf, template, output, page_w, page_h = validate(summary, allow_pending=args.allow_unreviewed)
     source_review_status = str(summary["source"]["review_status"]).strip().casefold()
     source_reviewed_ids = (list(summary["source"].get("reviewed_ids", []))
-                           if source_review_status == "manual_checked" else [])
+                           if source_review_status in {"manual_checked", "pending"} else [])
     source_item_ids = source_review_item_ids(summary)
     python_exe = args.python.resolve(strict=True) if args.python.exists() else Path(sys.executable).resolve()
     run_dir = output.parent / (output.stem + "_qa")
@@ -1446,6 +1453,8 @@ def main() -> int:
         report["status"] = "built_with_qa_errors"
     elif warnings:
         report["status"] = "page_built_with_qa_warnings" if not args.all_pages_qa else "built_with_qa_warnings"
+    elif source_review_status == "pending":
+        report["status"] = "page_built_pending_source_review"
     else:
         report["status"] = "page_complete_template_pages_pending" if not args.all_pages_qa else "complete"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

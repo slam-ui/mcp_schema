@@ -54,6 +54,21 @@ class LayoutGuardrailTests(unittest.TestCase):
         self.assertEqual(scheme_builder.validate_source_review_inventory(
             {"review_status": "synthetic_fixture"}, summary), [])
 
+    def test_pending_source_can_only_build_as_explicit_unreviewed_draft(self) -> None:
+        summary = {"objects": [], "subobjects": [], "elements": [{"id": "device", "interfaces": [{"id": "port"}]}],
+                   "links": [{"id": "wire"}], "annotations": []}
+        with self.assertRaisesRegex(ValueError, "source.review_status"):
+            scheme_builder.validate_source_review_status({"review_status": "pending"})
+        self.assertEqual(scheme_builder.validate_source_review_status(
+            {"review_status": "pending"}, allow_pending=True), "pending")
+        self.assertEqual(scheme_builder.validate_source_review_inventory(
+            {"review_status": "pending", "reviewed_ids": ["device", "port"]}, summary,
+            allow_pending=True), ["device", "port"])
+        with self.assertRaisesRegex(ValueError, "contain only IDs"):
+            scheme_builder.validate_source_review_inventory(
+                {"review_status": "pending", "reviewed_ids": ["device", "not_in_summary"]}, summary,
+                allow_pending=True)
+
     def test_book_build_status_keeps_real_sheets_pending_visual_review(self) -> None:
         self.assertEqual(book_builder.classify_book_status(["manual_checked"], 0, 0, False),
                          "built_pending_visual_review")

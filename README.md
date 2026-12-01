@@ -25,6 +25,8 @@ The builder rejects missing pages, duplicate page numbers, mismatched source PDF
 
 For one-page iteration, run `pipeline\build_scheme_from_summary.py summary.json`. It clears only the page described by that summary, checks that page, and reports that other template pages are still pending.
 
+During source review, use `--allow-unreviewed` to build a visual draft from a summary whose `source.review_status` is `pending`. The report remains `page_built_pending_source_review`; any partial `source.reviewed_ids` list is retained as progress and cannot be used to claim completion. Final book builds still require exact, complete review ID lists.
+
 ## QA
 
 ```powershell
